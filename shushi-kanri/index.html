@@ -502,6 +502,14 @@ nav button.on{color:var(--indigo);font-weight:700}
       <div class="note" id="migMsg">※ 同じIDの商品は上書きされるので、2回押しても重複しません。写真は旧リンクのまま表示されます。</div>
     </div>
     <div class="fcard">
+      <h3>Muse 連携（CSV自動送信）</h3>
+      <div class="frow"><label>送信先リポジトリ</label><input id="ghRepo" placeholder="ryotaikemine/shushi-sync"></div>
+      <div class="frow"><label>GitHubトークン</label><input id="ghToken" type="password" placeholder="github_pat_…"></div>
+      <button class="btn ghost" id="btnGhSave" style="margin-top:0">連携設定を保存</button>
+      <button class="btn ghost" id="btnGhSend" style="margin-top:0">今すぐ送信</button>
+      <div class="note" id="ghMsg"></div>
+    </div>
+    <div class="fcard">
       <h3>手数料率（％）</h3>
       <div class="fgrid">
         <div class="frow"><label>ヤフオク</label><input id="feeヤフオク" type="number" step="0.1" inputmode="decimal"></div>
@@ -561,6 +569,8 @@ const LS = {
 };
 let settings = LS.get('settings', {url:'', key:'', fees:{'ヤフオク':10,'メルカリ':10,'ラクマ':10,'その他':10}});
 if(!settings.fees) settings.fees = {'ヤフオク':10,'メルカリ':10,'ラクマ':10,'その他':10};
+if(settings.ghRepo == null) settings.ghRepo = 'ryotaikemine/shushi-sync';
+if(settings.ghToken == null) settings.ghToken = '';
 
 const cfg = (FB_CONFIG.apiKey ? FB_CONFIG : LS.get('fbConfig', null));
 let fbApp = null, auth = null, db = null, storage = null, user = null;
@@ -701,6 +711,7 @@ function startSync(){
     LS.set('cacheItems', items);
     setSyncInfo();
     render();
+    scheduleMuseSync();
   }, err => {
     console.error(err);
     $('syncInfo').textContent = '同期エラー';
@@ -1499,21 +1510,57 @@ function runImport(){
   switchView('viewList');
   render();
 }
-function exportCSV(){
+function buildCSVText(){
   const head = FIELDS.filter(f=>f!=='更新日時');
   const esc = v => { const s = String(v??''); return /[",\n]/.test(s)? '"'+s.replace(/"/g,'""')+'"' : s; };
   const lines = [head.join(',')].concat(items.map(it=> head.map(k=>esc(it[k])).join(',')));
-  const blob = new Blob(['\uFEFF'+lines.join('\r\n')], {type:'text/csv'});
+  return '\uFEFF'+lines.join('\r\n');
+}
+function exportCSV(){
+  const blob = new Blob([buildCSVText()], {type:'text/csv'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = '収支管理_' + today() + '.csv';
   a.click();
 }
 
+/* ============ Muse 連携（CSV自動送信） ============ */
+let museSyncTimer = null;
+function csvHash(v){ let h = 5381; for(let i=0;i<v.length;i++){ h = ((h<<5)+h+v.charCodeAt(i))|0; } return String(h) + ':' + v.length; }
+function b64utf8(v){ const bytes = new TextEncoder().encode(v); let bin = ''; const CH = 0x8000; for(let i=0;i<bytes.length;i+=CH){ bin += String.fromCharCode.apply(null, bytes.subarray(i, i+CH)); } return btoa(bin); }
+function setGhMsg(){ const el = $('ghMsg'); if(!el) return; const st = LS.get('museSyncState', ''); el.textContent = 'データが変わった時だけ、最新のCSVを指定リポジトリへ自動で送ります。トークンはこの端末の中にだけ保存されます。' + (st ? '（前回: ' + st + '）' : ''); }
+function scheduleMuseSync(){ if(museSyncTimer) clearTimeout(museSyncTimer); museSyncTimer = setTimeout(()=>{ sendCsvToGitHub(false); }, 5000); }
+async function sendCsvToGitHub(force){
+  try{
+    const repo = (settings.ghRepo || '').trim(), token = (settings.ghToken || '').trim();
+    if(!repo || !token) return;
+    if(!items || !items.length) return;
+    const csv = buildCSVText();
+    const h = csvHash(csv);
+    if(!force && LS.get('museSyncHash','') === h) return;
+    const api = 'https://api.github.com/repos/' + repo + '/contents/shushi-latest.csv';
+    const headers = { 'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    let sha = null;
+    const gr = await fetch(api, { headers });
+    if(gr.ok){ const gj = await gr.json(); sha = gj.sha; }
+    else if(gr.status !== 404){ throw new Error('読み取り失敗 ' + gr.status); }
+    const body = { message: '収支CSV自動同期', content: b64utf8(csv) };
+    if(sha) body.sha = sha;
+    const pr = await fetch(api, { method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/json' }, headers), body: JSON.stringify(body) });
+    if(!pr.ok) throw new Error('送信失敗 ' + pr.status);
+    LS.set('museSyncHash', h);
+    LS.set('museSyncState', new Date().toLocaleString('ja-JP') + ' 送信OK ' + items.length + '件');
+    setGhMsg();
+  }catch(e){ try{ LS.set('museSyncState', '送信失敗: ' + e.message); setGhMsg(); }catch(_){} }
+}
+function saveGhSettings(){ settings.ghRepo = $('ghRepo').value.trim() || 'ryotaikemine/shushi-sync'; settings.ghToken = $('ghToken').value.trim(); LS.set('settings', settings); toast('連携設定を保存しました'); sendCsvToGitHub(true); }
+
 /* ============ 設定 ============ */
 function loadSettingsUI(){
   for(const k of ['ヤフオク','メルカリ','ラクマ','その他']) $('fee'+k).value = settings.fees[k];
   $('mUrl').value = settings.url || ''; $('mKey').value = settings.key || '';
+  $('ghRepo').value = settings.ghRepo || 'ryotaikemine/shushi-sync'; $('ghToken').value = settings.ghToken || '';
+  setGhMsg();
   $('cfgBox').style.display = (FB_CONFIG.apiKey || (cfg && cfg.apiKey)) ? 'none' : '';
   if(!db){ $('connMsg').textContent = '⚠️ Firebaseの設定がまだ入っていません'; }
   $('loginBox').style.display = user ? 'none' : '';
@@ -2020,6 +2067,8 @@ $('f画像').addEventListener('input', ()=>{ if($('f画像').value.trim()){ form
 $('csvFile').addEventListener('change', e=>{ if(e.target.files[0]) handleCSV(e.target.files[0]); });
 $('btnImport').onclick = runImport;
 $('btnExport').onclick = exportCSV;
+$('btnGhSave').onclick = saveGhSettings;
+$('btnGhSend').onclick = ()=>{ sendCsvToGitHub(true); };
 document.querySelectorAll('#viewForm input, #viewForm select').forEach(el=> el.addEventListener('input', liveCalc));
 
 render();
