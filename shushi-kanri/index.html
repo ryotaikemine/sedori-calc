@@ -150,6 +150,13 @@ nav button.on{color:var(--indigo);font-weight:700}
 .pagehead{padding:14px 14px 4px;font-size:16px;font-weight:700}
 .formwrap{padding:8px 14px 20px}
 .fcard{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);padding:14px;margin-bottom:12px}
+.trow{display:flex;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+.tinfo{flex:1;min-width:0}
+.tname{font-size:13px;font-weight:600;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.tsub{font-size:11px;color:var(--sub);margin-top:2px}
+.tact{flex:0 0 auto;display:flex;flex-direction:column;gap:4px}
+.tbtn{padding:8px 10px;border-radius:8px;font-size:12px;font-weight:700;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+.tbtn.del{color:var(--bad);border-color:transparent;background:none;font-weight:600}
 .fcard h3{font-size:13px;color:var(--indigo);margin-bottom:10px;letter-spacing:.05em}
 .frow{margin-bottom:10px}
 .frow label{display:block;font-size:12px;color:var(--sub);margin-bottom:3px}
@@ -532,6 +539,11 @@ nav button.on{color:var(--indigo);font-weight:700}
       <div id="csvPreview"></div>
       <button class="btn primary" id="btnImport" style="display:none">この内容で取り込む</button>
     </div>
+    <div class="fcard" id="trashCard">
+      <h3 id="trashTitle">ゴミ箱</h3>
+      <div class="note" style="margin-bottom:8px">削除した商品は30日間ここに残り、写真ごと元に戻せます。30日たつと自動で完全に消えます。</div>
+      <div id="trashList"></div>
+    </div>
     <div class="fcard">
       <h3>バックアップ</h3>
       <button class="btn ghost" id="btnExport" style="margin-top:0">全データをCSVで書き出す</button>
@@ -597,6 +609,8 @@ function cleanItem(it){ // Firestoreに入れる形（undefined禁止）
 }
 let savedSearches = LS.get('savedSearches', []);
 let items = LS.get('cacheItems', []);
+let trash = LS.get('cacheTrash', []); // ゴミ箱（削除日が入っている商品）。一覧・集計・CSVには出ない
+const TRASH_DAYS = 30;
 let statusFilter = LS.get('statusFilter', '');
 let sortMode = LS.get('sortMode', 'new');
 let detailMode = LS.get('detailMode', true);
@@ -614,8 +628,8 @@ const TIERS = [
 ];
 const FIELDS = ['ID','ステータス','商品名','プラットフォーム','種類','仕入れ元','仕入日','出品日','発送日','取引日','取引完了日',
   '販売価格','仕入額','手数料','送料','梱包資材','その他経費','相場','開始価格','予想売価',
-  '元値','使用ポイント','使用クーポン','ポイント付与','備考','更新日時','画像','同梱ID','購入者','小画像'];
-const CSV_SKIP = ['更新日時','小画像']; // CSV（書き出し・連携）には出さない項目
+  '元値','使用ポイント','使用クーポン','ポイント付与','備考','更新日時','画像','同梱ID','購入者','小画像','削除日'];
+const CSV_SKIP = ['更新日時','小画像','削除日']; // CSV（書き出し・連携）には出さない項目
 let selected = new Set();   // 一覧で選択中の商品ID（同梱用）
 let bundleEditing = null;   // 同梱フォームで扱っている同梱ID（新規は null）
 let bundleIds = [];         // 同梱フォームに並んでいる商品ID
@@ -712,11 +726,16 @@ function startSync(){
   if(unsubItems){ unsubItems(); unsubItems = null; }
   if(!db || !user) return;
   unsubItems = onSnapshot(collection(db, COL), { includeMetadataChanges: true }, snap => {
-    items = snap.docs.map(d => d.data());
+    const all = snap.docs.map(d => d.data());
+    items = all.filter(x => !x['削除日']);
+    trash = all.filter(x => x['削除日']);
     pendingWrites = snap.docs.filter(d => d.metadata.hasPendingWrites).length;
     LS.set('cacheItems', items);
+    LS.set('cacheTrash', trash);
     setSyncInfo();
     render();
+    renderTrash();
+    if(!snap.metadata.fromCache) purgeOldTrash();
     scheduleMuseSync();
   }, err => {
     console.error(err);
@@ -767,18 +786,75 @@ function putItems(list){ // 複数まとめて（1回の送信）
   batches.forEach(b=> b.commit().catch(e=>{ console.error(e); toast('送信に失敗しました: ' + e.message); }));
   return out;
 }
-function removeItem(it){
+function removeItem(it){ // 削除＝ゴミ箱へ移す（写真は消さない。30日後に自動で完全削除）
   const id = String(it['ID']);
+  const cur = items.find(x=>String(x['ID'])===id) || it;
+  const now = nowIso();
   items = items.filter(x=>String(x['ID'])!==id);
   LS.set('cacheItems', items);
+  trash = trash.filter(x=>String(x['ID'])!==id);
+  trash.unshift(Object.assign({}, cur, { '削除日': now, '更新日時': now }));
+  LS.set('cacheTrash', trash);
+  if(typeof selected !== 'undefined' && selected.delete) selected.delete(id);
+  updateDoc(doc(db, COL, id), { '削除日': now, '更新日時': now }).catch(e=>{ console.error(e); toast('削除の送信に失敗: ' + e.message); });
+  renderTrash();
+}
+function restoreItem(it){ // ゴミ箱から元に戻す
+  const id = String(it['ID']);
+  const now = nowIso();
+  trash = trash.filter(x=>String(x['ID'])!==id);
+  LS.set('cacheTrash', trash);
+  const back = Object.assign({}, it, { '削除日': '', '更新日時': now });
+  upsertLocal(back);
+  updateDoc(doc(db, COL, id), { '削除日': '', '更新日時': now }).catch(e=>{ console.error(e); toast('元に戻す送信に失敗: ' + e.message); });
+  renderTrash();
+}
+function purgeItem(it){ // 完全に削除（元に戻せない）
+  const id = String(it['ID']);
+  trash = trash.filter(x=>String(x['ID'])!==id);
+  LS.set('cacheTrash', trash);
   dropUpload(id);
   deleteDoc(doc(db, COL, id)).catch(e=>{ console.error(e); toast('削除の送信に失敗: ' + e.message); });
-  // 複製した商品は同じ写真を共有している → 他の商品がまだ使っている写真は消さない
+  // 複製した商品は同じ写真を共有している → 他の商品（ゴミ箱の中も含む）がまだ使っている写真は消さない
+  const others = items.concat(trash);
   [String(it['画像']||''), String(it['小画像']||'')].forEach((u, i)=>{
     if(u.indexOf('firebasestorage') < 0) return;
     const key = i===0 ? '画像' : '小画像';
-    if(items.some(x=> String(x[key]||'') === u)) return;
+    if(others.some(x=> String(x[key]||'') === u)) return;
     try{ deleteObject(sRef(storage, u)).catch(()=>{}); }catch(e){}
+  });
+  renderTrash();
+}
+function trashDaysLeft(it){
+  const t = Date.parse(it['削除日']);
+  if(!t) return TRASH_DAYS;
+  return Math.max(0, TRASH_DAYS - Math.floor((Date.now() - t) / 86400000));
+}
+function purgeOldTrash(){ // 30日を過ぎた物を自動で完全削除
+  trash.filter(it=>{ const t = Date.parse(it['削除日']); return t && (Date.now() - t) > TRASH_DAYS * 86400000; }).forEach(purgeItem);
+}
+function renderTrash(){
+  const box = $('trashList'); if(!box) return;
+  const ttl = $('trashTitle'); if(ttl) ttl.textContent = 'ゴミ箱（' + trash.length + '件）';
+  if(!trash.length){ box.innerHTML = '<div class="note">ゴミ箱は空です</div>'; return; }
+  box.innerHTML = '';
+  trash.slice().sort((a,b)=> String(b['削除日']).localeCompare(String(a['削除日']))).forEach(it=>{
+    const row = document.createElement('div');
+    row.className = 'trow';
+    row.innerHTML = '<div class="thumb"></div>'
+      + '<div class="tinfo"><div class="tname"></div><div class="tsub"></div></div>'
+      + '<div class="tact"><button class="tbtn back">元に戻す</button><button class="tbtn del">完全に削除</button></div>';
+    const u = thumbOf(it);
+    if(u){ const im = document.createElement('img'); im.className = 'thumb'; im.loading = 'lazy'; im.src = u; row.querySelector('.thumb').replaceWith(im); }
+    row.querySelector('.tname').textContent = String(it['商品名']||'').trim() || '(名称未設定)';
+    row.querySelector('.tsub').textContent = 'あと' + trashDaysLeft(it) + '日で完全に削除';
+    row.querySelector('.back').onclick = ()=>{ if(!requireLogin()) return; restoreItem(it); toast('元に戻しました'); render(); };
+    row.querySelector('.del').onclick = ()=>{
+      if(!requireLogin()) return;
+      if(!confirm('完全に削除します。写真も消えて、元に戻せなくなります。よろしいですか？')) return;
+      purgeItem(it); toast('完全に削除しました');
+    };
+    box.appendChild(row);
   });
 }
 
@@ -861,7 +937,7 @@ async function processUploads(){
           const r = sRef(storage, 'images/' + id + '.jpg');
           await uploadBytes(r, rec.blob, { contentType: 'image/jpeg', cacheControl: IMG_CACHE });
           const url = await getDownloadURL(r);
-          const local = items.find(x=>String(x['ID'])===id);
+          const local = items.find(x=>String(x['ID'])===id) || trash.find(x=>String(x['ID'])===id);
           if(local){
             // 一覧用の小さい写真（失敗しても元の写真だけで続行）
             let surl = '';
@@ -1476,7 +1552,7 @@ function deleteItem(){
   if(!confirm('この商品を削除します。よろしいですか？')) return;
   const it = items.find(x=>String(x['ID'])===String(editingId)) || {'ID': editingId};
   removeItem(it);
-  toast('削除しました');
+  toast('ゴミ箱に移しました（30日以内なら設定から戻せます）');
   switchView('viewList');
   render();
 }
@@ -1607,6 +1683,7 @@ function saveGhSettings(){ settings.ghRepo = $('ghRepo').value.trim() || 'ryotai
 
 /* ============ 設定 ============ */
 function loadSettingsUI(){
+  renderTrash();
   for(const k of ['ヤフオク','メルカリ','ラクマ','その他']) $('fee'+k).value = settings.fees[k];
   $('mUrl').value = settings.url || ''; $('mKey').value = settings.key || '';
   $('ghRepo').value = settings.ghRepo || 'ryotaikemine/shushi-sync'; $('ghToken').value = settings.ghToken || '';
@@ -1834,7 +1911,7 @@ function swipeDel(it){
   const nm = String(it['商品名'] || '(名称未設定)').slice(0, 20);
   if(!confirm(nm + ' を削除します。よろしいですか？')) return;
   removeItem(it);
-  toast('削除しました');
+  toast('ゴミ箱に移しました（30日以内なら設定から戻せます）');
   render();
 }
 
