@@ -614,7 +614,8 @@ const TIERS = [
 ];
 const FIELDS = ['ID','ステータス','商品名','プラットフォーム','種類','仕入れ元','仕入日','出品日','発送日','取引日','取引完了日',
   '販売価格','仕入額','手数料','送料','梱包資材','その他経費','相場','開始価格','予想売価',
-  '元値','使用ポイント','使用クーポン','ポイント付与','備考','更新日時','画像','同梱ID','購入者'];
+  '元値','使用ポイント','使用クーポン','ポイント付与','備考','更新日時','画像','同梱ID','購入者','小画像'];
+const CSV_SKIP = ['更新日時','小画像']; // CSV（書き出し・連携）には出さない項目
 let selected = new Set();   // 一覧で選択中の商品ID（同梱用）
 let bundleEditing = null;   // 同梱フォームで扱っている同梱ID（新規は null）
 let bundleIds = [];         // 同梱フォームに並んでいる商品ID
@@ -772,8 +773,13 @@ function removeItem(it){
   LS.set('cacheItems', items);
   dropUpload(id);
   deleteDoc(doc(db, COL, id)).catch(e=>{ console.error(e); toast('削除の送信に失敗: ' + e.message); });
-  const u = String(it['画像']||'');
-  if(u.indexOf('firebasestorage') >= 0){ try{ deleteObject(sRef(storage, u)).catch(()=>{}); }catch(e){} }
+  // 複製した商品は同じ写真を共有している → 他の商品がまだ使っている写真は消さない
+  [String(it['画像']||''), String(it['小画像']||'')].forEach((u, i)=>{
+    if(u.indexOf('firebasestorage') < 0) return;
+    const key = i===0 ? '画像' : '小画像';
+    if(items.some(x=> String(x[key]||'') === u)) return;
+    try{ deleteObject(sRef(storage, u)).catch(()=>{}); }catch(e){}
+  });
 }
 
 /* ============ 写真の送信キュー（スマホ内に保存→裏で送信・再送） ============ */
@@ -791,6 +797,32 @@ async function idbPut(rec){ const d = await idbOpen(); return new Promise((rs,rj
 async function idbDel(id){ const d = await idbOpen(); return new Promise((rs,rj)=>{ const t = d.transaction(IDB_STORE,'readwrite'); t.objectStore(IDB_STORE).delete(id); t.oncomplete=()=>rs(); t.onerror=()=>rj(t.error); }); }
 
 const localImg = {};          // ID → 端末内プレビューURL（送信完了まで）
+const IMG_CACHE = 'public, max-age=31536000, immutable'; // 写真は上書きのたびにURLが変わるので、端末に長く覚えさせて良い
+const THUMB_MAX = 240;        // 一覧用の小さい写真の長辺
+function makeThumb(blob){
+  return new Promise((resolve, reject)=>{
+    const img = new Image();
+    const url = URL.createObjectURL(blob);
+    img.onload = ()=>{
+      try{
+        const r = Math.min(1, THUMB_MAX / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width*r)), h = Math.max(1, Math.round(img.height*r));
+        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        URL.revokeObjectURL(url);
+        cv.toBlob(b=> b ? resolve(b) : reject(new Error('小さい写真を作れませんでした')), 'image/jpeg', 0.8);
+      }catch(e){ URL.revokeObjectURL(url); reject(e); }
+    };
+    img.onerror = ()=>{ URL.revokeObjectURL(url); reject(new Error('画像を読めませんでした')); };
+    img.src = url;
+  });
+}
+// 一覧に出す写真：小さい写真があればそれ、無ければ元の写真、送信前ならスマホ内の写真
+function thumbOf(it){
+  const big = String(it['画像']||'').trim();
+  const small = big ? String(it['小画像']||'').trim() : '';
+  return small || big || localImg[String(it['ID'])] || '';
+}
 let uploadQueueSize = 0;
 let uploading = false;
 async function enqueueUpload(id, blob){
@@ -827,13 +859,21 @@ async function processUploads(){
       for(let attempt=0; attempt<3 && !ok; attempt++){
         try{
           const r = sRef(storage, 'images/' + id + '.jpg');
-          await uploadBytes(r, rec.blob, { contentType: 'image/jpeg' });
+          await uploadBytes(r, rec.blob, { contentType: 'image/jpeg', cacheControl: IMG_CACHE });
           const url = await getDownloadURL(r);
           const local = items.find(x=>String(x['ID'])===id);
           if(local){
-            local['画像'] = url; local['更新日時'] = nowIso();
-            await updateDoc(doc(db, COL, id), { '画像': url, '更新日時': local['更新日時'] }).catch(async e=>{
-              if(String(e.code||'').indexOf('not-found')>=0){ try{ await deleteObject(r); }catch(_){ } }
+            // 一覧用の小さい写真（失敗しても元の写真だけで続行）
+            let surl = '';
+            const rs = sRef(storage, 'images/' + id + '_s.jpg');
+            try{
+              const small = await makeThumb(rec.blob);
+              await uploadBytes(rs, small, { contentType: 'image/jpeg', cacheControl: IMG_CACHE });
+              surl = await getDownloadURL(rs);
+            }catch(e){ console.error('thumb fail', id, e); surl = ''; }
+            local['画像'] = url; local['小画像'] = surl; local['更新日時'] = nowIso();
+            await updateDoc(doc(db, COL, id), { '画像': url, '小画像': surl, '更新日時': local['更新日時'] }).catch(async e=>{
+              if(String(e.code||'').indexOf('not-found')>=0){ try{ await deleteObject(r); }catch(_){ } try{ await deleteObject(rs); }catch(_){ } }
               else throw e;
             });
           } else {
@@ -1014,7 +1054,7 @@ function card(it){
     daysTag = `<span class="tag ${cls}">在庫${d}日</span>`;
   }
   const sellShow = sold ? ('<span style="color:var(--sub);font-weight:400;font-size:12px">売却 </span>' + yen(num(it['販売価格']))) : (num(it['開始価格'])? ('<span style="color:var(--sub);font-weight:400;font-size:12px">予定 </span>' + yen(num(it['開始価格'])) + '〜') : (num(it['予想売価'])? ('<span style="color:var(--sub);font-weight:400;font-size:12px">予想 </span>' + yen(num(it['予想売価']))) : ''));
-  const imgUrl = String(it['画像']||'').trim() || localImg[String(it['ID'])] || '';
+  const imgUrl = thumbOf(it);
   const esc2 = v => String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   const jpDate = ds => { if(!ds) return ''; const p = ds.split('-'); return p.length===3? (p[0].slice(2) + '/' + Number(p[1]) + '/' + Number(p[2])) : ds; };
   const soldDate = normDate(it['取引完了日']) || normDate(it['取引日']) || normDate(it['取引日']);
@@ -1044,7 +1084,7 @@ function card(it){
       + '</div>';
   }
   el.innerHTML = '<div class="i-top">'
-    + (imgUrl? '<img class="thumb" src="' + imgUrl + '" loading="lazy">' : '<div class="thumb"></div>')
+    + (imgUrl? '<img class="thumb" src="' + imgUrl + '" loading="lazy" decoding="async">' : '<div class="thumb"></div>')
     + '<div style="flex:1;min-width:0">'
     +   '<div style="display:flex;gap:6px;align-items:flex-start">'
     +     '<div class="i-name" style="flex:1">' + esc2(String(it['商品名']||'').trim() || '(名称未設定)') + '</div>'
@@ -1094,7 +1134,7 @@ function bundleCard(bid, list){
   const esc2 = v => String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   const jpDate = ds => { if(!ds) return ''; const p = ds.split('-'); return p.length===3? (p[0].slice(2) + '/' + Number(p[1]) + '/' + Number(p[2])) : ds; };
   const thumbs = list.slice(0,3).map((it,i)=>{
-    const u = String(it['画像']||'').trim() || localImg[String(it['ID'])] || '';
+    const u = thumbOf(it);
     const left = 'left:' + (i*14) + 'px;z-index:' + (3-i);
     return u ? '<img src="' + esc2(u) + '" style="' + left + '" loading="lazy">' : '<div class="ph" style="' + left + '"></div>';
   }).join('') + (list.length>3 ? '<span class="more">+' + (list.length-3) + '</span>' : '');
@@ -1155,7 +1195,7 @@ function openBundle(bid){
   $('bundleTitle').textContent = bid ? '同梱を編集' : '同梱で売れた商品';
   $('btnBundleRelease').style.display = bid ? '' : 'none';
   const esc2 = v => String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-  const img = it => { const u = String(it['画像']||'').trim() || localImg[String(it['ID'])] || ''; return u ? '<img src="' + esc2(u) + '">' : '<div class="ph"></div>'; };
+  const img = it => { const u = thumbOf(it); return u ? '<img src="' + esc2(u) + '">' : '<div class="ph"></div>'; };
   $('bStrip').innerHTML = list.map(img).join('');
   $('bCount').textContent = list.length + '点をまとめて1回で発送した取引として記録します';
   const first = list[0];
@@ -1362,6 +1402,7 @@ function openForm(id){
   $('btnBundleOpen').style.display = (it && it['同梱ID'])? '' : 'none';
   const get = k => it? (it[k]??'') : '';
   ['商品名','仕入れ元','備考','画像'].forEach(k=> $('f'+k).value = get(k));
+  formImg0 = $('f画像').value;
   formPendingBlob = null;
   $('calcPanel').style.display = 'none'; $('cPrice').value = ''; $('cDisc').value = '';
   updateImgPrev();
@@ -1416,9 +1457,13 @@ function saveItem(){
     const old = items.find(x=>String(x['ID'])===String(editingId));
     if(old && old['更新日時']) it['更新日時'] = old['更新日時'];
     if(old){ it['同梱ID'] = old['同梱ID'] || ''; it['購入者'] = old['購入者'] || ''; } // 同梱の紐づけは単品編集で消さない
+    // 写真欄を触っていない → 今の写真をそのまま残す（フォームを開いている間に裏の送信が終わっても消さない）
+    if(old && !formPendingBlob && String(it['画像']||'') === String(formImg0||'')){
+      it['画像'] = old['画像'] || ''; it['小画像'] = old['小画像'] || '';
+    }
   }
   const blob = formPendingBlob;
-  if(blob) it['画像'] = ''; // 送信完了後にURLが入る
+  if(blob){ it['画像'] = ''; it['小画像'] = ''; } // 送信完了後にURLが入る
   const saved = putItem(it);
   if(blob){ enqueueUpload(saved['ID'], blob); formPendingBlob = null; }
   toast('保存しました');
@@ -1516,7 +1561,7 @@ function runImport(){
   render();
 }
 function buildCSVText(){
-  const head = FIELDS.filter(f=>f!=='更新日時');
+  const head = FIELDS.filter(f=>CSV_SKIP.indexOf(f) < 0);
   const esc = v => { const s = String(v??''); return /[",\n]/.test(s)? '"'+s.replace(/"/g,'""')+'"' : s; };
   const lines = [head.join(',')].concat(items.map(it=> head.map(k=>esc(it[k])).join(',')));
   return '\uFEFF'+lines.join('\r\n');
@@ -1692,6 +1737,7 @@ function resizeImage(file){
   });
 }
 let formPendingBlob = null; // フォームで選んだ写真（保存時に送信キューへ）
+let formImg0 = '';           // フォームを開いた時点の写真URL（触っていないかの判定用）
 async function uploadImage(file){
   const msg = $('imgMsg');
   msg.style.display = '';
@@ -2041,6 +2087,8 @@ async function dupItem(){
   const n = Math.max(1, Math.min(20, parseInt(nStr, 10) || 0));
   if(!n) return;
   const base = formItem();
+  { const cur = items.find(x=>String(x['ID'])===String(editingId));
+    if(cur && String(base['画像']||'') === String(cur['画像']||'')) base['小画像'] = cur['小画像'] || ''; }
   const copies = [];
   for(let i=0; i<n; i++){
     const c = Object.assign({}, base);
