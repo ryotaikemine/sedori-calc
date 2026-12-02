@@ -93,6 +93,11 @@ header{background:var(--indigo);color:#fff;padding:10px 14px calc(10px);position
 .empty{text-align:center;color:var(--sub);padding:40px 20px;font-size:14px}
 
 .thumb{flex:0 0 auto;width:52px;height:52px;object-fit:cover;border-radius:8px;background:var(--paper)}
+/* 写真の状態を見分ける：写真なし＝文字、読み込み失敗＝↻（タップで再読込）、灰色だけ＝読み込み中 */
+div.thumb,.ph{display:flex;align-items:center;justify-content:center;text-align:center;font-size:9px;line-height:1.25;color:var(--sub);box-sizing:border-box}
+div.thumb:not(.imgfail)::after,.ph:not(.imgfail)::after{content:'写真\Aなし';white-space:pre}
+.imgfail{border:1px dashed var(--sub) !important;cursor:pointer;font-size:20px !important;font-weight:700}
+.imgfail::after{content:'↻'}
 
 /* ---- 選択・同梱 ---- */
 .stamp.pick{cursor:pointer}
@@ -1039,7 +1044,7 @@ function card(it){
       + '</div>';
   }
   el.innerHTML = '<div class="i-top">'
-    + (imgUrl? '<img class="thumb" src="' + imgUrl + '" loading="lazy" onerror="this.style.visibility=\'hidden\'">' : '<div class="thumb"></div>')
+    + (imgUrl? '<img class="thumb" src="' + imgUrl + '" loading="lazy">' : '<div class="thumb"></div>')
     + '<div style="flex:1;min-width:0">'
     +   '<div style="display:flex;gap:6px;align-items:flex-start">'
     +     '<div class="i-name" style="flex:1">' + esc2(String(it['商品名']||'').trim() || '(名称未設定)') + '</div>'
@@ -1055,7 +1060,7 @@ function card(it){
     + '</div>'
   + '</div>';
   el.querySelector('.i-name').textContent = it['商品名'] || '(名称未設定)';
-  const tEl = el.querySelector('.thumb'); if(tEl) tEl.src = imgUrl;
+  const tEl = el.querySelector('img.thumb'); if(tEl) tEl.src = imgUrl;
   el.addEventListener('click', ()=> openForm(it['ID']));
   // 右上の丸をタップで選択（同梱にする）
   const id = String(it['ID']);
@@ -1615,6 +1620,48 @@ async function migrateOld(){
   }catch(e){ $('migMsg').textContent = '❌ 失敗: ' + e.message; }
   btn.disabled = false;
 }
+
+/* ============ 写真の読み込み失敗 → 自動で再挑戦 ============
+   電波が弱い瞬間に失敗しても、そのまま空白で固まらないようにする。
+   3回まで自動で読み直し、それでもダメなら ↻ を出す（タップ／電波復帰／アプリに戻った時に再読込）。 */
+const IMG_RETRY_MAX = 3;
+const IMG_SEL = 'img.thumb, .stack img, .bstrip img, .brow img';
+function imgFailBox(img){
+  const box = document.createElement('div');
+  box.className = (img.className ? img.className + ' ' : '') + 'imgfail' + (img.classList.contains('thumb') ? '' : ' ph');
+  const st = img.getAttribute('style'); if(st) box.setAttribute('style', st);
+  box.dataset.src0 = img.dataset.src0 || img.getAttribute('src') || '';
+  box.title = '写真を読み込めませんでした。タップで再読込';
+  return box;
+}
+function imgRestore(box){
+  const img = document.createElement('img');
+  img.className = box.className.replace(/\s*\b(imgfail|ph)\b/g, '').trim();
+  const st = box.getAttribute('style'); if(st) img.setAttribute('style', st);
+  img.dataset.src0 = box.dataset.src0;
+  img.src = box.dataset.src0;
+  box.replaceWith(img);
+}
+document.addEventListener('error', e=>{
+  const img = e.target;
+  if(!img || img.tagName !== 'IMG' || !img.matches || !img.matches(IMG_SEL)) return;
+  const src = img.dataset.src0 || img.getAttribute('src') || '';
+  if(!src) return;
+  img.dataset.src0 = src;
+  const n = Number(img.dataset.retry || 0);
+  if(n >= IMG_RETRY_MAX){ if(img.isConnected) img.replaceWith(imgFailBox(img)); return; }
+  img.dataset.retry = n + 1;
+  setTimeout(()=>{ if(!img.isConnected) return; img.removeAttribute('loading'); img.src = src; }, 1200 * (n + 1));
+}, true);
+document.addEventListener('click', e=>{
+  const box = e.target && e.target.closest ? e.target.closest('.imgfail') : null;
+  if(!box) return;
+  e.stopPropagation(); e.preventDefault();
+  imgRestore(box);
+}, true);
+function retryFailedImgs(){ if(!navigator.onLine) return; document.querySelectorAll('.imgfail').forEach(imgRestore); }
+window.addEventListener('online', retryFailedImgs);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) retryFailedImgs(); });
 
 /* ============ 画像 ============ */
 function updateImgPrev(){
