@@ -522,6 +522,15 @@ nav button.on{color:var(--indigo);font-weight:700}
       <div class="note" id="ghMsg"></div>
     </div>
     <div class="fcard">
+      <h3>LOKI ｜ 取引の受信</h3>
+      <p class="note">非公開の shushi-sync から受信します。初期設定では反映前に１件ずつ確認します。売上は入金待ちになります。</p>
+      <label><input style="width:auto" type="checkbox" id="lokiAuto"> 確定した仕入れ・売上を自動反映</label>
+      <p class="note">この端末でアプリを開いている間、約５分ごとに確認。商品名の修正とゴミ箱への移動は「今すぐ確認」で承認が必要です。</p>
+      <button class="btn ghost" id="lokiRead">今すぐ確認</button>
+      <div id="lokiMsg" role="status" class="note" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+      <details id="lokiLog"><summary>変更履歴・最新の変更を取り消す</summary><div class="note" id="lokiHistory" style="overflow-wrap:anywhere"></div></details>
+    </div>
+    <div class="fcard">
       <h3>手数料率（％）</h3>
       <div class="fgrid">
         <div class="frow"><label>ヤフオク</label><input id="feeヤフオク" type="number" step="0.1" inputmode="decimal"></div>
@@ -564,7 +573,7 @@ nav button.on{color:var(--indigo);font-weight:700}
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch, runTransaction } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { getStorage, ref as sRef, uploadBytes, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js";
 
 /* ============ Firebase 設定 ============
@@ -602,9 +611,11 @@ if(cfg && cfg.apiKey){
 const COL = 'items';
 function newId(){ return 'ITEM-' + Date.now() + '-' + Math.random().toString(36).slice(2,6); }
 function nowIso(){ return new Date().toISOString(); }
-function cleanItem(it){ // Firestoreに入れる形（undefined禁止）
+function cleanItem(it){
+  const saved=it.ID && [...items,...trash].find(x=>x.ID===it.ID); // Firestoreに入れる形（undefined禁止）
   const o = {};
   FIELDS.forEach(k=>{ const v = it[k]; o[k] = (v===undefined || v===null)? '' : v; });
+  if(saved?._loki)o._loki=saved._loki;
   return o;
 }
 let savedSearches = LS.get('savedSearches', []);
@@ -736,6 +747,10 @@ function startSync(){
     render();
     renderTrash();
     if(!snap.metadata.fromCache) purgeOldTrash();
+    const firstLive=!lokiReady && !snap.metadata.fromCache;
+    lokiReady=!snap.metadata.fromCache;
+    if(firstLive)setTimeout(()=>lokiFetch(false),500);
+    if($('lokiLog').open)lokiHistory();
     scheduleMuseSync();
   }, err => {
     console.error(err);
@@ -2239,6 +2254,144 @@ $('f画像').addEventListener('input', ()=>{ if($('f画像').value.trim()){ form
 $('csvFile').addEventListener('change', e=>{ if(e.target.files[0]) handleCSV(e.target.files[0]); });
 $('btnImport').onclick = runImport;
 $('btnExport').onclick = exportCSV;
+// LOKI v1: data only, scoped to the signed-in account on this device.
+const lokiRepo='ryotaikemine/shushi-sync';
+function checkLoki(ok,msg){if(!ok) throw Error(msg)}
+function lokiPlan(q,old,day){
+  const check=checkLoki;
+  const str=v=>typeof v==='string' && v===v.trim() && v.length>0 && v.length<=180 && !/[<>"'\x00-\x1f]/.test(v) && !/^[=+@-]/.test(v);
+  const money=v=>Number.isSafeInteger(v)&&v>=0&&v<=99999999;
+  const date=v=>typeof v==='string' && /^20\d\d-\d\d-\d\d$/.test(v)&&v<=day&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().startsWith(v);
+  check(q && /^[A-Za-z0-9][A-Za-z0-9_-]{5,79}$/.test(q.key||'') && typeof q.key==='string','取引キー不正');
+  const buy=q.op==='buy',sale=q.op==='sale';
+  const allowed={buy:'name brand source date cost',sale:'id name date price shipping platform fee',edit:'id name newName',trash:'id name'};
+  check(Object.hasOwn(allowed,q.op)&&typeof q.op==='string'&&Object.keys(q).every(k=>('key op confirmed issued '+allowed[q.op]).split(' ').includes(k)),'対象外の項目');
+  check(date(q.issued)&&Date.parse(day)-Date.parse(q.issued)<14*86400000,'発行から14日以内の依頼のみ受信');
+  check(q.confirmed===true && str(q.name),'確定情報・商品名が必要');
+  if(buy){
+    check(str(q.brand)&&str(q.source)&&date(q.date)&&money(q.cost)&&q.cost>0,'ブランド・仕入先・日付・送料込額を確認');
+    const title=q.name.includes(q.brand)?q.name:q.brand+' '+q.name;
+    check(str(title),'商品名を確認');
+    return {商品名:title,仕入額:q.cost,仕入日:q.date,仕入れ元:q.source,ステータス:'出品前'};
+  }
+  check(old&&old.ID===q.id&&old.商品名===q.name&&!old.削除日&&!old.同梱ID,'商品不一致・削除済み・同梱');
+  if(sale){
+    check(['出品前','出品中'].includes(old.ステータス)&&!Number(old.販売価格)&&!old.取引日&&!old.取引完了日&&!Number(old.手数料),'売上情報あり');
+    check(date(q.date)&&q.date>=String(old.仕入日||'')&&q.date>=String(old.出品日||'')&&money(q.price)&&q.price>0&&money(q.shipping)&&
+      ['ヤフオク','メルカリ','ラクマ','メルカリShops','Yahoo!フリマ','その他'].includes(q.platform),'取引日・売価・送料・販路を確認');
+    const fee=q.fee===undefined?Math.round(q.price/10):q.fee;
+    check(money(fee)&&fee>0&&fee<=q.price,'手数料不正');
+    return {販売価格:q.price,送料:q.shipping,手数料:fee,取引日:q.date,プラットフォーム:q.platform,ステータス:'入金待ち'};
+  }
+  if(q.op==='edit'){check(str(q.newName),'変更後の商品名が必要');return {商品名:q.newName}}
+  return {削除日:nowIso()};
+}
+function lokiEqual(a,b){
+  const canon=o=>JSON.stringify(o,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?
+    Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+  return canon(a)===canon(b);
+}
+function lokiNext(id,old,patch,key,op){
+  const history=old?._loki||[];
+  checkLoki(history.length<80&&!history.some(h=>h.key===key),'処理済みまたは履歴上限');
+  const at=nowIso(), before={};
+  for(const k of Object.keys(patch))before[k]=old?.[k]??'';
+  const next={...(old||cleanItem({ID:id})),...patch,更新日時:at,
+    _loki:[...history,{key,op,at,before,after:patch}]};
+  checkLoki(new TextEncoder().encode(JSON.stringify(next)).length<850000,'保存容量を確認');
+  return next;
+}
+function lokiUndo(it){
+  const last=it._loki.at(-1);
+  checkLoki(last.op!=='undo'&&it.更新日時===last.at&&Object.keys(last.after).every(k=>it[k]===last.after[k]),'後続変更あり。手動で確認してください');
+  return last.op==='buy'?{削除日:nowIso()}:last.before;
+}
+
+let lokiBusy=false,lokiReady=false;
+const lokiAll=()=>[...items,...trash];
+const lokiAuto=()=>!!user && LS.get('lokiOwner','')===user.uid;
+const lokiMsg=s=>$('lokiMsg').textContent=s;
+async function lokiCommit(uid,id,old,patch,key,op){
+  checkLoki(user?.uid===uid&&lokiReady&&!pendingWrites,'同期待ち');
+  const ref=doc(db,COL,id);
+  await runTransaction(db,async tx=>{
+    const snap=await tx.get(ref);
+    checkLoki(user?.uid===uid && lokiEqual(snap.data(),old),'データ更新あり。再読込してください');
+    tx.set(ref,lokiNext(id,old,patch,key,op));
+  });
+}
+function lokiHistory(){
+  const box=$('lokiHistory');box.replaceChildren();
+  if(!user||!lokiReady)return;
+  const uid=user.uid;
+  const rows=lokiAll().flatMap(it=>(it._loki||[]).map(h=>({it,h}))).sort((a,b)=>b.h.at.localeCompare(a.h.at));
+  for(const {it,h} of rows){
+    const p=document.createElement('p');
+    p.textContent=new Date(h.at).toLocaleString('ja-JP')+' '+it.商品名+' '+h.key+' '+h.op+' '+JSON.stringify(h.after)+' ';
+    if(h===it._loki.at(-1)&&h.op!=='undo'&&h.at===it.更新日時){
+      const b=document.createElement('button');b.textContent='取り消す';
+      b.onclick=async()=>{
+        try{
+          const patch=lokiUndo(it);
+          if(!confirm(it.商品名+' の変更を取り消しますか？\n'+JSON.stringify(patch)))return;
+          await lokiCommit(uid,it.ID,it,patch,'undo-'+h.key,'undo');
+          lokiMsg('取り消しました');
+        }catch(e){lokiMsg(e.message)}
+      };p.append(b);
+    }
+    box.append(p);
+  }
+  if(!rows.length)box.textContent='反映履歴はありません';
+}
+async function lokiFetch(manual){
+  if(lokiBusy||!user||(!manual&&!lokiAuto()))return;
+  lokiBusy=true;
+  const uid=user.uid;
+  try{
+    checkLoki(lokiReady&&!pendingWrites,'Firebaseの同期完了を待ってください');
+    checkLoki(settings.ghRepo===lokiRepo&&settings.ghToken,'GitHub連携設定が必要です');
+    lokiMsg('確認中…');
+    const res=await fetch('https://api.github.com/repos/'+lokiRepo+'/contents/loki-inbox.json',{
+      cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(20000),
+      headers:{Authorization:'Bearer '+settings.ghToken,Accept:'application/vnd.github.raw+json'}});
+    checkLoki(res.ok,'受信失敗 HTTP '+res.status);
+    const data=await res.json();
+    checkLoki(data?.version===1&&Array.isArray(data.events)&&data.events.length<=300,'受信形式エラー');
+    const keys=new Set();
+    for(const q of data.events){checkLoki(q&&!keys.has(q.key),'受信キー重複');keys.add(q.key)}
+    let done=0,skip=0;const errors=[];
+    const day=new Date(Date.now()+32400000).toISOString().slice(0,10);
+    for(const q of data.events){
+      try{
+        checkLoki(user?.uid===uid&&(manual||lokiAuto()),'接続変更');
+        const all=lokiAll();
+        if(all.some(i=>i._loki?.some(h=>h.key===q.key))){skip++;continue}
+        const buy=q.op==='buy',id=buy?'LOKI-'+q.key:q.id;
+        const old=all.find(i=>i.ID===id);
+        const patch=lokiPlan(q,old,day);
+        if(buy)checkLoki(!old&&!all.some(i=>i.商品名===patch.商品名&&i.仕入日===q.date&&realCost(i)===q.cost),'既存仕入と重複の可能性');
+        const review=!lokiAuto()||!['buy','sale'].includes(q.op);
+        if(review){
+          checkLoki(manual,'本人確認待ち');
+          const profit=q.op==='sale'?'\n利益 '+profitOf({...old,...patch})+'円':'';
+          checkLoki(confirm('帳簿に反映しますか？\n'+id+' '+q.name+'\n'+JSON.stringify(patch,null,2)+profit),'保留');
+        }
+        await lokiCommit(uid,id,old,patch,q.key,q.op);done++;
+      }catch(e){errors.push(String(q.key).slice(0,80)+' '+e.message)}
+    }
+    lokiMsg(new Date().toLocaleTimeString()+' 反映 '+done+'件・処理済 '+skip+'件・保留 '+errors.length+'件\n'+errors.join('\n'));
+    lokiHistory();
+  }catch(e){lokiMsg('LOKI '+e.message)}finally{lokiBusy=false}
+}
+$('lokiRead').onclick=()=>{if(requireLogin())lokiFetch(true)};
+$('lokiAuto').onchange=e=>{
+  if(!e.target.checked){LS.set('lokiOwner','');return}
+  if(!requireLogin()||!confirm('この端末で非公開の shushi-sync から確定仕入・売上を自動反映します。書き込み権限を持つ人が登録できます。開始しますか？')){e.target.checked=false;return}
+  LS.set('lokiOwner',user.uid);lokiFetch(false);
+};
+$('lokiLog').ontoggle=()=>{if($('lokiLog').open)lokiHistory()};
+setInterval(()=>lokiFetch(false),300000);
+
 $('btnGhSave').onclick = saveGhSettings;
 $('btnGhSend').onclick = ()=>{ sendCsvToGitHub(true); };
 document.querySelectorAll('#viewForm input, #viewForm select').forEach(el=> el.addEventListener('input', liveCalc));
@@ -2248,6 +2401,10 @@ refreshQueueSize().then(render);
 if(auth){
   onAuthStateChanged(auth, u => {
     user = u;
+    lokiReady=false;
+    $('lokiAuto').checked=lokiAuto();
+    $('lokiHistory').replaceChildren();
+    lokiMsg('');
     if(u){ startSync(); processUploads(); }
     else { if(unsubItems){ unsubItems(); unsubItems = null; } loadSettingsUI(); switchView('viewSettings'); }
     setSyncInfo();
