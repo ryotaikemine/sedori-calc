@@ -1012,7 +1012,19 @@ function matches(it, query){
   }
   return true;
 }
-function idTime(it){ const m = String(it['ID']||'').match(/ITEM-([0-9]+)/); return m? parseInt(m[1],10) : 0; }
+function idTime(it){
+  const id=String(it['ID']||'');
+  const m=id.match(/^ITEM-([0-9]+)/);
+  if(m) return parseInt(m[1],10);
+  if(id.startsWith('LOKI-')){
+    // LOKIの購入時の履歴を登録日時とする。後から編集しても順番を変えない。
+    const h=Array.isArray(it._loki)?it._loki.find(x=>x.op==='buy'&&Number.isFinite(Date.parse(x.at))):null;
+    if(h)return Date.parse(h.at);
+    const fallback=Date.parse(normDate(it['仕入日'])||'');
+    return Number.isFinite(fallback)?fallback:0;
+  }
+  return 0;
+}
 function comparator(){
   const bd = it => normDate(it['仕入日'])||'';
   switch(sortMode){
@@ -2257,6 +2269,17 @@ $('btnExport').onclick = exportCSV;
 // LOKI v1: data only, scoped to the signed-in account on this device.
 const lokiRepo='ryotaikemine/shushi-sync';
 function checkLoki(ok,msg){if(!ok) throw Error(msg)}
+// LOKIの画像は実際の出品画像のみ。任意のURL・HTML・認証付きURLは受け付けない。
+function lokiImage(v){
+  if(typeof v!=='string'||v.length>1000||v!==v.trim()||/[<>"'\x00-\x1f]/.test(v))return false;
+  try{
+    const u=new URL(v);
+    if(u.protocol!=='https:'||u.username||u.password||u.port||u.hash)return false;
+    if(u.hostname==='static.mercdn.net')return /^\/(?:thumb\/item\/jpeg|item\/detail\/orig|item\/detail\/jpeg)\/m\d+_\d+\.(?:jpg|jpeg|png|webp)$/i.test(u.pathname)&&(/^\?\d+$/.test(u.search)||!u.search);
+    if(u.hostname==='auc-pctr.c.yimg.jp'||u.hostname==='auctions.c.yimg.jp')return !u.search||u.search.length<300;
+    return false;
+  }catch{return false}
+}
 function lokiPlan(q,old,day){
   const check=checkLoki;
   const str=v=>typeof v==='string' && v===v.trim() && v.length>0 && v.length<=180 && !/[<>"'\x00-\x1f]/.test(v) && !/^[=+@-]/.test(v);
@@ -2264,17 +2287,50 @@ function lokiPlan(q,old,day){
   const date=v=>typeof v==='string' && /^20\d\d-\d\d-\d\d$/.test(v)&&v<=day&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().startsWith(v);
   check(q && /^[A-Za-z0-9][A-Za-z0-9_-]{5,79}$/.test(q.key||'') && typeof q.key==='string','取引キー不正');
   const buy=q.op==='buy',sale=q.op==='sale';
-  const allowed={buy:'name brand source date cost',sale:'id name date price shipping platform fee',edit:'id name newName',trash:'id name'};
+  const pricingKeys='marketPrice startPrice expectedSale pricingNote';
+  const allowed={buy:'name brand brandKana source date cost image '+pricingKeys,sale:'id name date price shipping platform fee',edit:'id name newName image',pricing:'id name '+pricingKeys,trash:'id name'};
+  const pricingPatch=(existing)=>{
+    const patch={};
+    const fields={marketPrice:'相場',startPrice:'開始価格',expectedSale:'予想売価'};
+    for(const [key,field] of Object.entries(fields)){
+      if(q[key]===undefined)continue;
+      check(money(q[key])&&q[key]>0,'値付け金額を確認');
+      check(!existing||existing[field]==null||String(existing[field]).trim()===''||Number(existing[field])===0||Number(existing[field])===q[key],field+'に既存の金額があります');
+      patch[field]=q[key];
+    }
+    if(q.pricingNote!==undefined){
+      check(str(q.pricingNote)&&Object.keys(patch).length>0,'値付け根拠を確認');
+      const line='LOKI値付け: '+q.pricingNote;
+      const prior=String(existing?.備考||'');
+      patch.備考=prior.split('\n').includes(line)?prior:[prior,line].filter(Boolean).join('\n');
+    }
+    return patch;
+  };
   check(Object.hasOwn(allowed,q.op)&&typeof q.op==='string'&&Object.keys(q).every(k=>('key op confirmed issued '+allowed[q.op]).split(' ').includes(k)),'対象外の項目');
   check(date(q.issued)&&Date.parse(day)-Date.parse(q.issued)<14*86400000,'発行から14日以内の依頼のみ受信');
   check(q.confirmed===true && str(q.name),'確定情報・商品名が必要');
   if(buy){
     check(str(q.brand)&&str(q.source)&&date(q.date)&&money(q.cost)&&q.cost>0,'ブランド・仕入先・日付・送料込額を確認');
-    const title=q.name.includes(q.brand)?q.name:q.brand+' '+q.name;
+    let title=q.name.includes(q.brand)?q.name:q.brand+' '+q.name;
+    if(q.brandKana!==undefined){
+      check(str(q.brandKana)&&/[ァ-ヿ]/.test(q.brandKana),'カタカナブランド名を確認');
+      if(!title.includes(q.brandKana))title=title.replace(q.brand,q.brand+' '+q.brandKana);
+    }
     check(str(title),'商品名を確認');
-    return {商品名:title,仕入額:q.cost,仕入日:q.date,仕入れ元:q.source,ステータス:'出品前'};
+    const patch={商品名:title,仕入額:q.cost,仕入日:q.date,仕入れ元:q.source,ステータス:'出品前'};
+    if(q.image!==undefined){
+      check(lokiImage(q.image),'商品画像URLを確認');
+      patch.画像=q.image;
+    }
+    return {...patch,...pricingPatch()};
   }
   check(old&&old.ID===q.id&&old.商品名===q.name&&!old.削除日&&!old.同梱ID,'商品不一致・削除済み・同梱');
+  if(q.op==='pricing'){
+    check(['出品前','出品中'].includes(old.ステータス)&&!Number(old.販売価格)&&!old.取引日&&!old.取引完了日,'売却済みまたは状態不一致');
+    const patch=pricingPatch(old);
+    check(Object.keys(patch).length>0,'値付け項目なし');
+    return patch;
+  }
   if(sale){
     check(['出品前','出品中'].includes(old.ステータス)&&!Number(old.販売価格)&&!old.取引日&&!old.取引完了日&&!Number(old.手数料),'売上情報あり');
     check(date(q.date)&&q.date>=String(old.仕入日||'')&&q.date>=String(old.出品日||'')&&money(q.price)&&q.price>0&&money(q.shipping)&&
@@ -2283,7 +2339,16 @@ function lokiPlan(q,old,day){
     check(money(fee)&&fee>0&&fee<=q.price,'手数料不正');
     return {販売価格:q.price,送料:q.shipping,手数料:fee,取引日:q.date,プラットフォーム:q.platform,ステータス:'入金待ち'};
   }
-  if(q.op==='edit'){check(str(q.newName),'変更後の商品名が必要');return {商品名:q.newName}}
+  if(q.op==='edit'){
+    check(str(q.newName),'変更後の商品名が必要');
+    const patch={商品名:q.newName};
+    if(q.image!==undefined){
+      check(lokiImage(q.image),'商品画像URLを確認');
+      check(!old.画像||old.画像===q.image,'既存画像あり。手動で確認してください');
+      patch.画像=q.image;
+    }
+    return patch;
+  }
   return {削除日:nowIso()};
 }
 function lokiEqual(a,b){
