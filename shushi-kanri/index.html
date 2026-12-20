@@ -2269,7 +2269,8 @@ $('btnExport').onclick = exportCSV;
 // LOKI v1: data only, scoped to the signed-in account on this device.
 const lokiRepo='ryotaikemine/shushi-sync';
 function checkLoki(ok,msg){if(!ok) throw Error(msg)}
-// LOKIの画像は実際の出品画像のみ。任意のURL・HTML・認証付きURLは受け付けない。
+// LOKIの画像は実際の現物写真のみ。既知の仕入先・画像CDNの公開HTTPS画像を許可。
+// 新規仕入先は公式の商品ページで画像URLを実証後、ここに追加する。
 function lokiImage(v){
   if(typeof v!=='string'||v.length>1000||v!==v.trim()||/[<>"'\x00-\x1f]/.test(v))return false;
   try{
@@ -2277,6 +2278,15 @@ function lokiImage(v){
     if(u.protocol!=='https:'||u.username||u.password||u.port||u.hash)return false;
     if(u.hostname==='static.mercdn.net')return /^\/(?:thumb\/item\/jpeg|item\/detail\/orig|item\/detail\/jpeg)\/m\d+_\d+\.(?:jpg|jpeg|png|webp)$/i.test(u.pathname)&&(/^\?\d+$/.test(u.search)||!u.search);
     if(u.hostname==='auc-pctr.c.yimg.jp'||u.hostname==='auctions.c.yimg.jp')return !u.search||u.search.length<300;
+    // Kindal：公式商品画像のShopifyパス。画像リサイズと版番号だけ許可。
+    if(u.hostname==='shop.kind.co.jp')return /^\/cdn\/shop\/files\/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&[...u.searchParams].every(([k,v])=>['v','width','height'].includes(k)&&/^\d{1,16}$/.test(v));
+    // RAGTAG・トレファク公式商品画像。現物個票から取得したパスのみ送る。
+    if(u.hostname==='www.ragtag.jp')return /^\/img\/item\/[A-Za-z0-9_/-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
+    if(u.hostname==='ec.treasure-f.com')return /^\/images\/[A-Za-z0-9_/-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
+    if(u.hostname==='p1-d9ebd2ee.imageflux.jp')return /^\/c(?:!|%21)\/(?:w(?:=|%3D)\d{1,5}(?:,|%2C)h(?:=|%3D)\d{1,5}(?:,|%2C)a(?:=|%3D)\d(?:,|%2C)u(?:=|%3D)\d(?:,|%2C)q(?:=|%3D)\d{1,3})\/\d+\/\d+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
+    // 仕入先公式ホストと専用画像CDN。パスは静的な画像ファイル、クエリは画像サイズだけ。
+    const hosts=['img.fril.jp','image.rakuten.co.jp','shop.r10s.jp','www.trefac.jp','netmall.hardoff.co.jp','www.2ndstreet.jp'];
+    if(hosts.includes(u.hostname))return /^\/[A-Za-z0-9_./%-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!/%(?:2f|5c|00|0a|0d)/i.test(u.pathname)&&[...u.searchParams].every(([k,v])=>['v','width','height','w','h','_ex'].includes(k)&&/^\d{1,16}(?:x\d{1,5})?$/.test(v));
     return false;
   }catch{return false}
 }
@@ -2288,7 +2298,7 @@ function lokiPlan(q,old,day){
   check(q && /^[A-Za-z0-9][A-Za-z0-9_-]{5,79}$/.test(q.key||'') && typeof q.key==='string','取引キー不正');
   const buy=q.op==='buy',sale=q.op==='sale';
   const pricingKeys='marketPrice startPrice expectedSale pricingNote';
-  const allowed={buy:'name brand brandKana source date cost image '+pricingKeys,sale:'id name date price shipping platform fee',edit:'id name newName image',pricing:'id name '+pricingKeys,trash:'id name'};
+  const allowed={buy:'name brand brandKana source date cost image '+pricingKeys,sale:'id name date price shipping platform fee',edit:'id name newName image',image:'id name image',pricing:'id name '+pricingKeys,trash:'id name'};
   const pricingPatch=(existing)=>{
     const patch={};
     const fields={marketPrice:'相場',startPrice:'開始価格',expectedSale:'予想売価'};
@@ -2325,6 +2335,13 @@ function lokiPlan(q,old,day){
     return {...patch,...pricingPatch()};
   }
   check(old&&old.ID===q.id&&old.商品名===q.name&&!old.削除日&&!old.同梱ID,'商品不一致・削除済み・同梱');
+  if(q.op==='image'){
+    // LOKI登録済の同一商品について、空欄へ画像だけ補完。手入力写真・金額・名称を変更しない。
+    check(/^LOKI-[A-Za-z0-9][A-Za-z0-9_-]{5,79}$/.test(q.id),'LOKI登録商品を確認');
+    check(lokiImage(q.image),'商品画像URLを確認');
+    check((!old.画像||old.画像===q.image)&&!old.小画像,'既存画像あり。手動で確認してください');
+    return {画像:q.image};
+  }
   if(q.op==='pricing'){
     check(['出品前','出品中'].includes(old.ステータス)&&!Number(old.販売価格)&&!old.取引日&&!old.取引完了日,'売却済みまたは状態不一致');
     const patch=pricingPatch(old);
@@ -2435,7 +2452,11 @@ async function lokiFetch(manual){
         const old=all.find(i=>i.ID===id);
         const patch=lokiPlan(q,old,day);
         if(buy)checkLoki(!old&&!all.some(i=>i.商品名===patch.商品名&&i.仕入日===q.date&&realCost(i)===q.cost),'既存仕入と重複の可能性');
-        const review=!lokiAuto()||!['buy','sale'].includes(q.op);
+        if(q.op==='image'){
+          checkLoki(!localImg[id],'写真アップロード中。同期後に確認');
+          if(old.画像===q.image){skip++;continue}
+        }
+        const review=!lokiAuto()||!['buy','sale','image'].includes(q.op);
         if(review){
           checkLoki(manual,'本人確認待ち');
           const profit=q.op==='sale'?'\n利益 '+profitOf({...old,...patch})+'円':'';
