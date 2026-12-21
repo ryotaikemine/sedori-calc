@@ -2276,14 +2276,14 @@ function lokiImage(v){
   try{
     const u=new URL(v);
     if(u.protocol!=='https:'||u.username||u.password||u.port||u.hash)return false;
-    if(u.hostname==='static.mercdn.net')return /^\/(?:thumb\/item\/jpeg|item\/detail\/orig|item\/detail\/jpeg)\/m\d+_\d+\.(?:jpg|jpeg|png|webp)$/i.test(u.pathname)&&(/^\?\d+$/.test(u.search)||!u.search);
+    if(u.hostname==='static.mercdn.net')return (/^\/(?:thumb\/item\/jpeg|item\/detail\/orig|item\/detail\/jpeg)\/m\d+_\d+\.(?:jpg|jpeg|png|webp)$/i.test(u.pathname)||/^\/item\/detail\/(?:orig|webp)\/photos\/m\d+_\d+\.jpg$/.test(u.pathname))&&(/^\?\d+$/.test(u.search)||!u.search);
     if(u.hostname==='auc-pctr.c.yimg.jp'||u.hostname==='auctions.c.yimg.jp')return !u.search||u.search.length<300;
     // Kindal：公式商品画像のShopifyパス。画像リサイズと版番号だけ許可。
     if(u.hostname==='shop.kind.co.jp')return /^\/cdn\/shop\/files\/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&[...u.searchParams].every(([k,v])=>['v','width','height'].includes(k)&&/^\d{1,16}$/.test(v));
     // RAGTAG・トレファク公式商品画像。現物個票から取得したパスのみ送る。
     if(u.hostname==='www.ragtag.jp')return /^\/img\/item\/[A-Za-z0-9_/-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
     if(u.hostname==='ec.treasure-f.com')return /^\/images\/[A-Za-z0-9_/-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
-    if(u.hostname==='p1-d9ebd2ee.imageflux.jp')return /^\/c(?:!|%21)\/(?:w(?:=|%3D)\d{1,5}(?:,|%2C)h(?:=|%3D)\d{1,5}(?:,|%2C)a(?:=|%3D)\d(?:,|%2C)u(?:=|%3D)\d(?:,|%2C)q(?:=|%3D)\d{1,3})\/\d+\/\d+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
+    if(u.hostname==='p1-d9ebd2ee.imageflux.jp')return /^\/c(?:!|%21)\/(?:w(?:=|%3D)\d{1,5}(?:,|%2C)h(?:=|%3D)\d{1,5}(?:,|%2C)a(?:=|%3D)\d(?:,|%2C)u(?:=|%3D)\d(?:,|%2C)q(?:=|%3D)\d{1,3})\/\d+\/(?:\d+\.(?:jpe?g|png|webp)|(?:\d{4}(?:_\d{2}){5}|IMG_\d{13}|IMG\d{14})\.jpg)$/i.test(u.pathname)&&!u.search;
     // 2026-12-21: 公式個票の写真リンクで実画像を確認した3形式。対象の静的パスに限定。
     if(u.hostname==='coco-golf.com')return /^\/upload\/save_image\/\d{10}\/K\d{6}-\d{1,2}\.jpg$/.test(u.pathname)&&!u.search;
     if(u.hostname==='assets.mercari-shops-static.com')return /^\/-\/large\/plain\/[A-Za-z0-9]{16,40}\.jpg(?:@|%40)jpg$/.test(u.pathname)&&!u.search;
