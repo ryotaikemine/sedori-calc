@@ -2284,6 +2284,10 @@ function lokiImage(v){
     if(u.hostname==='www.ragtag.jp')return /^\/img\/item\/[A-Za-z0-9_/-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
     if(u.hostname==='ec.treasure-f.com')return /^\/images\/[A-Za-z0-9_/-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
     if(u.hostname==='p1-d9ebd2ee.imageflux.jp')return /^\/c(?:!|%21)\/(?:w(?:=|%3D)\d{1,5}(?:,|%2C)h(?:=|%3D)\d{1,5}(?:,|%2C)a(?:=|%3D)\d(?:,|%2C)u(?:=|%3D)\d(?:,|%2C)q(?:=|%3D)\d{1,3})\/\d+\/\d+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!u.search;
+    // 2026-12-21: 公式個票の写真リンクで実画像を確認した3形式。対象の静的パスに限定。
+    if(u.hostname==='coco-golf.com')return /^\/upload\/save_image\/\d{10}\/K\d{6}-\d{1,2}\.jpg$/.test(u.pathname)&&!u.search;
+    if(u.hostname==='assets.mercari-shops-static.com')return /^\/-\/large\/plain\/[A-Za-z0-9]{16,40}\.jpg(?:@|%40)jpg$/.test(u.pathname)&&!u.search;
+    if(u.hostname==='img.fril.jp'&&/^\?\d{1,16}=?$/.test(u.search))return /^\/img\/\d+\/l\/\d+\.jpg$/.test(u.pathname);
     // 仕入先公式ホストと専用画像CDN。パスは静的な画像ファイル、クエリは画像サイズだけ。
     const hosts=['img.fril.jp','image.rakuten.co.jp','shop.r10s.jp','www.trefac.jp','netmall.hardoff.co.jp','www.2ndstreet.jp'];
     if(hosts.includes(u.hostname))return /^\/[A-Za-z0-9_./%-]+\.(?:jpe?g|png|webp)$/i.test(u.pathname)&&!/%(?:2f|5c|00|0a|0d)/i.test(u.pathname)&&[...u.searchParams].every(([k,v])=>['v','width','height','w','h','_ex'].includes(k)&&/^\d{1,16}(?:x\d{1,5})?$/.test(v));
